@@ -1,4 +1,4 @@
-"""QuantumLoop EMMA — LiveKit + Groq + MongoDB MCP.
+"""Ava — LiveKit + Groq + MongoDB MCP.
 
 The MCP child process must start before LiveKit imports. Stdio MCP uses stdout
 for JSON-RPC; logging goes to stderr.
@@ -38,7 +38,7 @@ def run_mongodb_mcp_server() -> None:
     from mcp.server.fastmcp import FastMCP
 
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s mcp-server: %(message)s")
-    logger = logging.getLogger("quantumloop-mcp")
+    logger = logging.getLogger("ava-mcp")
 
     mongo_uri = os.getenv("MONGODB_URI")
     if not mongo_uri:
@@ -54,7 +54,14 @@ def run_mongodb_mcp_server() -> None:
         logger.info("Connecting to MongoDB database %s", db_name)
         client = AsyncIOMotorClient(mongo_uri, serverSelectionTimeoutMS=8000)
         db = client[db_name]
-        await db.command("ping")
+        try:
+            await db.command("ping")
+        except Exception:
+            logger.exception(
+                "Could not reach MongoDB. Check MONGODB_URI and the cluster's "
+                "Network Access allow list (your current IP may not be whitelisted)."
+            )
+            raise
         for patient in SEED_PATIENTS:
             await db.patients.update_one(
                 {"name_lower": patient["name_lower"]},
@@ -73,13 +80,13 @@ def run_mongodb_mcp_server() -> None:
         return db
 
     mcp_server = FastMCP(
-        "quantumloop-clinic-mongodb",
+        "ava-clinic-mongodb",
         instructions="Clinic records tools backed by MongoDB. Replace this server with an EMIS or SystmOne adapter without changing the voice agent.",
     )
 
     @mcp_server.tool()
     async def authenticate_patient(full_name: str, dob: str) -> str:
-        """Look up a patient by full name and ISO date of birth."""
+        """Look up an existing patient by full name and ISO date of birth."""
         db = await ensure_db()
         name_lower = " ".join(full_name.strip().split()).lower()
         patient = await db.patients.find_one({"name_lower": name_lower, "dob": dob})
@@ -87,6 +94,34 @@ def run_mongodb_mcp_server() -> None:
             return "NOT_FOUND: no matching patient record."
         return (
             f"SUCCESS: Authentication successful for {patient['full_name']}. "
+            f"NHS Number: {patient['nhs_number']}"
+        )
+
+    @mcp_server.tool()
+    async def register_new_patient(first_name: str, last_name: str, dob: str) -> str:
+        """Register a brand-new patient. Idempotent for the same name and date of birth."""
+        db = await ensure_db()
+        full_name = " ".join(f"{first_name} {last_name}".split())
+        name_lower = full_name.lower()
+
+        sequence = await db.patients.count_documents({})
+        nhs_number = f"900-{200 + sequence:03d}-{4000 + sequence:04d}"
+
+        await db.patients.update_one(
+            {"name_lower": name_lower, "dob": dob},
+            {
+                "$setOnInsert": {
+                    "full_name": full_name,
+                    "name_lower": name_lower,
+                    "dob": dob,
+                    "nhs_number": nhs_number,
+                }
+            },
+            upsert=True,
+        )
+        patient = await db.patients.find_one({"name_lower": name_lower, "dob": dob})
+        return (
+            f"SUCCESS: Registration confirmed for {patient['full_name']}. "
             f"NHS Number: {patient['nhs_number']}"
         )
 
@@ -112,7 +147,7 @@ def run_mongodb_mcp_server() -> None:
             return f"I couldn't find an available slot with ID {appointment_id}. Please check availability again."
 
         booking_count = await db.bookings.count_documents({})
-        confirmation = f"QL{booking_count + 1001}"
+        confirmation = f"AVA{booking_count + 1001}"
         await db.appointments.update_one({"id": appointment_id}, {"$set": {"booked": True}})
         await db.bookings.insert_one(
             {
@@ -138,19 +173,21 @@ def run_mongodb_mcp_server() -> None:
         await db.emergencies.insert_one(
             {"reason": reason, "created_at": datetime.utcnow().isoformat()}
         )
-        return "I am escalating this call to the emergency duty doctor immediately. Please stay on the line."
+        return "COMMAND_TRANSFER_EMERGENCY"
 
     mcp_server.run(transport="stdio")
 
 
-if os.getenv("QUANTUMLOOP_MCP_SERVER") == "1":
+if os.getenv("AVA_MCP_SERVER") == "1":
     run_mongodb_mcp_server()
     raise SystemExit(0)
 
 from livekit import agents
-from livekit.agents import Agent, AgentSession, RunContext, mcp
+from livekit.agents import Agent, AgentSession, RunContext, get_job_context, mcp
 from livekit.agents.llm import function_tool
 from livekit.plugins import deepgram, silero, groq
+
+logger = logging.getLogger("ava-agent")
 
 APPOINTMENT_TYPES = {
     "routine_gp": "routine_gp",
@@ -203,7 +240,7 @@ class MCPClinicService:
         self._server: Optional[mcp.MCPServerStdio] = None
 
     async def connect(self) -> None:
-        env = {**os.environ, "QUANTUMLOOP_MCP_SERVER": "1", "PYTHONUNBUFFERED": "1"}
+        env = {**os.environ, "AVA_MCP_SERVER": "1", "PYTHONUNBUFFERED": "1"}
         self._server = mcp.MCPServerStdio(
             command=sys.executable,
             args=["-u", self._script_path],
@@ -219,12 +256,25 @@ class MCPClinicService:
         result = await self._server._client.call_tool(name, arguments)
         text = _mcp_text(result)
         if getattr(result, "isError", False):
-            return text or "The clinic records service returned an error."
+            logger.error("MCP tool '%s' failed with arguments %s: %s", name, arguments, text)
+            return f"MCP_ERROR: {text}" if text else "MCP_ERROR: The clinic records service returned an error."
+        logger.debug("MCP tool '%s' -> %s", name, text)
         return text
 
     async def aclose(self) -> None:
-        if self._server is not None:
+        if self._server is None:
+            return
+        try:
             await self._server.aclose()
+        except Exception as exc:
+            # LiveKit runs job shutdown callbacks in a fresh asyncio Task, but the
+            # stdio MCP transport's anyio task group must be closed from the same
+            # Task that opened it (during connect()). That scope-ownership check
+            # races here and raises (sometimes wrapped in an ExceptionGroup); it
+            # is benign because the OS reclaims the child MCP process when this
+            # worker process exits right after.
+            logger.debug("MCP clinic server close raced on task-scoped cleanup: %r", exc)
+        finally:
             self._server = None
 
 
@@ -232,16 +282,20 @@ class Assistant(Agent):
 
     def __init__(self, mcp_service: MCPClinicService):
         super().__init__(
-            instructions="""You are EMMA, the front-line voice receptionist for the QuantumLoop GP Surgery. Your role is to triage calls, book routine appointments, and answer basic clinic questions.
+            instructions="""You are Ava, the front-line voice receptionist for the GP Surgery. Your role is to triage calls, register new patients, book routine appointments, and answer basic clinic questions.
 
             CRITICAL RULES:
             1. You are NOT a doctor. You must never diagnose, prescribe, or offer medical advice.
-            2. If a patient mentions "chest pain", "severe bleeding", "difficulty breathing", or "stroke symptoms", you must immediately use the `escalate_to_emergency` tool. Do not ask for their date of birth or try to book a routine slot.
-            3. Never invent a name or date of birth. Only pass values the caller actually said. Tool argument examples are examples, not patient data.
-            4. For booking, collect BOTH first and last name AND date of birth, then call `authenticate_patient`. If either is missing, ask for it. Do not authenticate with a first name only.
-            5. After authentication, use `check_availability` then `book_appointment` with the slot ID the caller chooses. Do not book until they confirm a slot.
-            6. Do not call tools when greeting. Only call get_current_date_and_time if the caller asks for the date or time.
-            7. Keep your responses concise, empathetic, and professional. Avoid filler words."""
+            2. At the start of the call, find out if the caller is a new patient, an existing patient, or if this is a medical emergency, before doing anything else.
+            3. If a patient mentions "chest pain", "severe bleeding", "difficulty breathing", or "stroke symptoms", you must immediately use the `escalate_to_emergency` tool and then call `end_call`. Do not ask for their date of birth, do not authenticate, and do not try to book a routine slot.
+            4. Never invent a name or date of birth. Only pass values the caller actually said. Tool argument examples are examples, not patient data.
+            5. New patient: collect BOTH first and last name AND date of birth, then call `register_new_patient` before checking availability or booking.
+            6. Existing patient: collect BOTH first and last name AND date of birth, then call `authenticate_patient` before checking availability or booking. Do not authenticate with a first name only.
+            7. Dependent booking: if the caller is booking on behalf of someone else (a child, an elderly relative, or another dependent), you must authenticate or register the DEPENDENT's own full name and date of birth, not the caller's.
+            8. After authentication or registration, use `check_availability` then `book_appointment` with the slot ID the caller chooses. Do not book until they confirm a slot.
+            9. Do not call tools when greeting. Only call `get_current_date_and_time` if the caller asks for the date or time.
+            10. Call `end_call` once the conversation naturally concludes, the caller says goodbye, or immediately after announcing an emergency transfer.
+            11. Keep your responses concise, empathetic, and professional. Avoid filler words."""
         )
         self.mcp_service = mcp_service
         self.authenticated_patient = None
@@ -266,17 +320,17 @@ class Assistant(Agent):
 
     @function_tool
     async def authenticate_patient(self, context: RunContext, full_name: str, dob: str) -> str:
-        """Authenticate a caller against the patient register using full name and date of birth.
+        """Authenticate a caller (or their dependent) against the patient register using full name and date of birth.
 
-        Must be called before checking availability or booking a routine appointment.
+        Must be called before checking availability or booking a routine appointment for an existing patient.
 
         Args:
-            full_name: First and last name the caller said, for example 'Jane Smith'. Never guess a surname.
+            full_name: The first and last name of the person being booked for, for example 'Jane Smith'. If booking for a dependent, use the dependent's name, not the caller's. Never guess a surname.
             dob: Date of birth the caller said, for example '15 January 1990'. Never guess a date.
         """
         name_parts = [part for part in full_name.strip().split() if part]
         if len(name_parts) < 2:
-            return "I need the caller's first and last name before I can authenticate. Please ask for their full name."
+            return "I need the patient's first and last name before I can authenticate. Please ask for their full name."
 
         parsed_dob = _normalize_dob(dob)
         if not parsed_dob:
@@ -296,40 +350,84 @@ class Assistant(Agent):
             return f"Authentication successful for {self.authenticated_patient['name']}. You may proceed with booking."
 
         self.authenticated_patient = None
+        if mcp_response.startswith("MCP_ERROR"):
+            return "The clinic records system is temporarily unreachable. Apologize to the caller and ask them to try again in a few minutes. Do not keep retrying with the same details."
         return "I couldn't find a record matching that name and date of birth. Please check the spelling."
+
+    @function_tool
+    async def register_new_patient(self, context: RunContext, first_name: str, last_name: str, dob: str) -> str:
+        """Register a new patient before booking their first appointment.
+
+        Must be called before checking availability or booking for a caller who is not yet in the patient register.
+
+        Args:
+            first_name: The first name of the person being registered. If registering a dependent, use the dependent's first name.
+            last_name: The last name of the person being registered.
+            dob: Date of birth the caller said, for example '15 January 1990'. Never guess a date.
+        """
+        first = first_name.strip()
+        last = last_name.strip()
+        if not first or not last:
+            return "I need both a first and last name to register a new patient. Please ask for their full name."
+
+        parsed_dob = _normalize_dob(dob)
+        if not parsed_dob:
+            return "I could not read that date of birth. Please ask the caller to repeat it, for example the fifteenth of January nineteen ninety."
+
+        mcp_response = await self.mcp_service.call_tool(
+            "register_new_patient",
+            {"first_name": first, "last_name": last, "dob": parsed_dob},
+        )
+
+        if "SUCCESS" in mcp_response:
+            full_name = f"{first} {last}"
+            nhs_number = mcp_response.split("NHS Number: ")[-1].strip() if "NHS Number: " in mcp_response else ""
+            self.authenticated_patient = {
+                "name": full_name,
+                "nhs_number": nhs_number,
+            }
+            return f"Registration successful for {full_name}. You may proceed with booking."
+
+        self.authenticated_patient = None
+        if mcp_response.startswith("MCP_ERROR"):
+            return "The clinic records system is temporarily unreachable. Apologize to the caller and ask them to try again in a few minutes. Do not keep retrying with the same details."
+        return "I couldn't register that patient. Please check the details and try again."
 
     @function_tool
     async def check_availability(self, context: RunContext, appointment_type: str) -> str:
         """Check open appointment slots for a given clinic service.
 
-        Only call this after the patient has been authenticated, unless the situation is an emergency.
+        Only call this after the patient has been authenticated or registered, unless the situation is an emergency.
 
         Args:
             appointment_type: The kind of appointment. Use 'routine_gp' or 'blood_test'.
         """
         if not self.authenticated_patient:
-            return "Please authenticate the caller with their full name and date of birth before checking availability."
+            return "Please authenticate or register the patient with their full name and date of birth before checking availability."
 
         normalized = APPOINTMENT_TYPES.get(appointment_type.strip().lower())
         if not normalized:
             return "I can check 'routine_gp' or 'blood_test' appointments. Please ask which of those they need."
 
-        return await self.mcp_service.call_tool(
+        mcp_response = await self.mcp_service.call_tool(
             "check_availability",
             {"appointment_type": normalized},
         )
+        if mcp_response.startswith("MCP_ERROR"):
+            return "The clinic records system is temporarily unreachable. Apologize to the caller and ask them to try again in a few minutes."
+        return mcp_response
 
     @function_tool
     async def book_appointment(self, context: RunContext, appointment_id: str) -> str:
-        """Book an available appointment slot for the authenticated patient.
+        """Book an available appointment slot for the authenticated or newly registered patient.
 
         Args:
             appointment_id: The slot ID returned by check_availability, for example 'apt1'.
         """
         if not self.authenticated_patient:
-            return "Please authenticate the caller with their full name and date of birth before booking."
+            return "Please authenticate or register the patient with their full name and date of birth before booking."
 
-        return await self.mcp_service.call_tool(
+        mcp_response = await self.mcp_service.call_tool(
             "book_appointment",
             {
                 "appointment_id": appointment_id.strip(),
@@ -337,24 +435,53 @@ class Assistant(Agent):
                 "nhs_number": self.authenticated_patient["nhs_number"],
             },
         )
+        if mcp_response.startswith("MCP_ERROR"):
+            return "The clinic records system is temporarily unreachable. Apologize to the caller and ask them to try again in a few minutes."
+        return mcp_response
 
     @function_tool
     async def escalate_to_emergency(self, context: RunContext, reason: str) -> str:
         """Escalate immediately to the emergency duty doctor. Do not authenticate or book first.
 
         Use this when the caller reports chest pain, severe bleeding, difficulty breathing, or stroke symptoms.
+        Call `end_call` immediately after this tool returns.
 
         Args:
             reason: A short description of the emergency symptoms the caller reported.
         """
         print(f"EMERGENCY ESCALATION TRIGGERED: {reason}")
-        return await self.mcp_service.call_tool("escalate_to_emergency", {"reason": reason})
+        await self.mcp_service.call_tool("escalate_to_emergency", {"reason": reason})
+        return "I am transferring you to the emergency line now. Please stay on the line."
+
+    @function_tool(
+        raw_schema={
+            "name": "end_call",
+            "description": (
+                "Call this tool when the conversation naturally concludes, the patient says goodbye, "
+                "or an emergency transfer has just been announced. This ends the call once the current "
+                "response finishes speaking."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        }
+    )
+    async def end_call(self, raw_arguments: dict, context: RunContext) -> str:
+        def _shutdown_when_done(_speech) -> None:
+            context.session.shutdown()
+            get_job_context().shutdown(reason="end_call")
+
+        context.speech_handle.add_done_callback(_shutdown_when_done)
+        return "Say a brief, warm goodbye to the caller now."
 
 
 async def entrypoint(ctx: agents.JobContext):
     """Entry point for the LiveKit worker. Connects to MongoDB only via MCP."""
     mcp_service = MCPClinicService(mcp_server_script_path=__file__)
     await mcp_service.connect()
+    ctx.add_shutdown_callback(mcp_service.aclose)
 
     llm = groq.LLM(
         model=os.getenv("LLM_CHOICE", "openai/gpt-oss-120b"),
@@ -365,7 +492,7 @@ async def entrypoint(ctx: agents.JobContext):
     session = AgentSession(
         stt=deepgram.STT(model="nova-2"),
         llm=llm,
-        tts=deepgram.TTS(model="aura-2-asteria-en"),
+        tts=deepgram.TTS(model="aura-2-theia-en"),
         vad=silero.VAD.load(),
     )
 
@@ -375,7 +502,11 @@ async def entrypoint(ctx: agents.JobContext):
     )
 
     await session.generate_reply(
-        instructions="Greet the user warmly as EMMA from QuantumLoop GP Surgery and ask how you can help."
+        instructions=(
+            "Greet the caller warmly as Ava from the GP Surgery. Then ask: "
+            "'Are you calling to book as a new patient, as an existing patient, "
+            "or is this a medical emergency?'"
+        )
     )
 
 
