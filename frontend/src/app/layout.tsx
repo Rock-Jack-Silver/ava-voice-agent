@@ -14,8 +14,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Ava | GP Surgery Voice Line",
-  description: "Talk to Ava, the GP Surgery's AI voice receptionist.",
+  title: "Ava | Clinic Voice Platform",
+  description: "Talk to Ava, the GP Surgery's AI voice receptionist, and manage clinic operations.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

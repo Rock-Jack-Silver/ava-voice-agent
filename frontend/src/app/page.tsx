@@ -1,113 +1,57 @@
 "use client";
 
-import { useCallback, useState } from "react";
-import {
-  BarVisualizer,
-  DisconnectButton,
-  LiveKitRoom,
-  RoomAudioRenderer,
-  useVoiceAssistant,
-} from "@livekit/components-react";
+import { useState } from "react";
 
-function CallPanel({ onDisconnected }: { onDisconnected: () => void }) {
-  const { state, audioTrack } = useVoiceAssistant();
+import { AdminDashboard } from "@/components/admin/admin-dashboard";
+import { CallCenter } from "@/components/call-center";
 
-  return (
-    <div className="flex flex-col items-center gap-6">
-      <div className="h-32 w-full max-w-sm rounded-xl bg-slate-900/5 flex items-center justify-center">
-        <BarVisualizer
-          state={state}
-          barCount={7}
-          trackRef={audioTrack}
-          className="h-20 w-full max-w-xs"
-        />
-      </div>
-      <p className="text-sm font-medium capitalize text-slate-500">
-        {state ?? "connecting"}
-      </p>
-      <RoomAudioRenderer />
-      <DisconnectButton
-        onClick={onDisconnected}
-        className="rounded-full bg-red-600 px-6 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-red-700"
-      >
-        End Call
-      </DisconnectButton>
-    </div>
-  );
-}
+type ViewTab = "call-center" | "admin";
+
+const TABS: { id: ViewTab; label: string }[] = [
+  { id: "call-center", label: "Call Center" },
+  { id: "admin", label: "Admin Dashboard" },
+];
 
 export default function Home() {
-  const [token, setToken] = useState("");
-  const [isConnecting, setIsConnecting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const serverUrl = process.env.NEXT_PUBLIC_LIVEKIT_URL;
-
-  const startCall = useCallback(async () => {
-    setError(null);
-    setIsConnecting(true);
-    try {
-      const res = await fetch("/api/token");
-      if (!res.ok) {
-        throw new Error("Failed to fetch a call token.");
-      }
-      const data = await res.json();
-      setToken(data.token);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong.");
-    } finally {
-      setIsConnecting(false);
-    }
-  }, []);
-
-  const endCall = useCallback(() => {
-    setToken("");
-  }, []);
+  const [tab, setTab] = useState<ViewTab>("call-center");
 
   return (
-    <main className="flex min-h-screen flex-1 items-center justify-center bg-slate-50 p-6">
-      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
-        <div className="mb-8 text-center">
-          <p className="text-xs font-semibold uppercase tracking-widest text-sky-600">
-            GP Surgery Voice Line
-          </p>
-          <h1 className="mt-2 text-2xl font-bold text-slate-900">
-            Talk to Ava
-          </h1>
-          <p className="mt-2 text-sm text-slate-500">
-            Ava is our AI receptionist. She can triage your call, register new
-            patients, and book routine appointments.
-          </p>
+    <div className="flex min-h-screen flex-col bg-[var(--background)]">
+      <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/85 backdrop-blur-sm">
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-teal-500 text-sm font-bold text-white">
+              A
+            </div>
+            <div>
+              <p className="text-base font-semibold leading-tight tracking-tight text-slate-900">
+                Ava
+              </p>
+              <p className="text-[11px] font-medium uppercase tracking-widest text-slate-400">
+                Clinic Voice Platform
+              </p>
+            </div>
+          </div>
+
+          <nav className="flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 p-1">
+            {TABS.map((item) => (
+              <button
+                key={item.id}
+                onClick={() => setTab(item.id)}
+                className={`rounded-full px-4 py-1.5 text-sm font-medium transition ${
+                  tab === item.id
+                    ? "bg-white text-indigo-700 shadow-sm"
+                    : "text-slate-500 hover:text-slate-700"
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
         </div>
+      </header>
 
-        {error && (
-          <p className="mb-4 rounded-lg bg-red-50 px-4 py-2 text-sm text-red-600">
-            {error}
-          </p>
-        )}
-
-        {!token ? (
-          <button
-            onClick={startCall}
-            disabled={isConnecting}
-            className="w-full rounded-full bg-sky-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {isConnecting ? "Connecting..." : "Start Call"}
-          </button>
-        ) : (
-          <LiveKitRoom
-            token={token}
-            serverUrl={serverUrl}
-            connect={true}
-            audio={true}
-            video={false}
-            onDisconnected={endCall}
-            className="flex justify-center"
-          >
-            <CallPanel onDisconnected={endCall} />
-          </LiveKitRoom>
-        )}
-      </div>
-    </main>
+      <main className="flex-1">{tab === "call-center" ? <CallCenter /> : <AdminDashboard />}</main>
+    </div>
   );
 }
